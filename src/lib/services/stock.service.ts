@@ -14,7 +14,8 @@ import type {
   CorrectProductionInInput,
 } from "@/lib/validators/stock-movement";
 import type { PaginationParams, PaginatedResult } from "@/lib/api-utils";
-import { ServiceError } from "./errors";
+import { validateTonEntry } from "@/lib/stock-entry-limits";
+import { ServiceError, toServiceError } from "./errors";
 import { logAudit } from "./audit.service";
 import { withRetry } from "./tx-retry";
 import { logger } from "@/lib/logger";
@@ -451,6 +452,19 @@ async function recordInbound(
           throw new ServiceError("bundleCountMustBeInteger");
         }
 
+        let bundleCount: number | null = null;
+        if (unit === "TON") {
+          const requiresBundleCount = isDualUnit(location.segment);
+          const tonIssue = validateTonEntry({
+            tons: quantity.toNumber(),
+            bundleCount: data.bundleCount,
+            requiresBundleCount,
+            enforceEntryMax: type === "PRODUCTION_IN",
+          });
+          if (tonIssue) throw toServiceError(tonIssue);
+          if (requiresBundleCount) bundleCount = data.bundleCount ?? null;
+        }
+
         if (needsSize) {
           if (data.sizeId == null) {
             throw new ServiceError("sizeRequiredForLocation");
@@ -548,6 +562,7 @@ async function recordInbound(
             classificationId,
             quantity: quantity.toFixed(3),
             unit,
+            bundleCount,
             shift,
             reason: data.reason?.trim() || null,
             createdById: userId,
@@ -568,6 +583,7 @@ async function recordInbound(
             classificationId,
             quantity: quantity.toNumber(),
             unit,
+            bundleCount,
             shift,
           },
         });
@@ -627,29 +643,45 @@ export function recordOpeningBalance(
 
 export interface CorrectProductionResult {
   originalMovementId: number;
-  reverseMovementId: number | null;
+  reverseMovementId: number;
   newMovementId: number;
-  /** Quantity actually reversed from the old bay (may be < original). */
+  /** Always the full original quantity. */
   reversedQuantity: number;
-  /** True when prior load-out/transfer left less than the original entry qty. */
-  partialReverse: boolean;
-  /** i18n key under `errors` when partialReverse; null otherwise. */
-  warningKey: "productionCorrectPartialReverse" | null;
+  /** Old bay's ledger line (size × class × unit) after the correction. */
+  sourceBalance: number;
+  /** i18n key under `errors` when that line ends below zero; null otherwise. */
+  warningKey: "productionCorrectSourceNegative" | null;
   warningParams: {
     locationName: string;
-    reversed: string;
-    original: string;
+    balance: string;
   } | null;
 }
 
 /**
+ * Ledger line holding a production entry's stock today. Dedicating or
+ * un-dedicating a first-grade bay retags every line on it, so the row's own
+ * classification can be stale.
+ */
+function classificationHoldingEntry(
+  entry: { grade: SalesOrderGrade | null; classificationId: number | null },
+  location: { allowedGrade: SalesOrderGrade | null; expectedClassificationId: number | null },
+): number | null {
+  if (entry.grade !== "FIRST" || location.allowedGrade !== "FIRST") {
+    return entry.classificationId;
+  }
+  return location.expectedClassificationId ?? null;
+}
+
+/**
  * Correct a PRODUCTION_IN without rewriting history:
- *  1) ADJUSTMENT (−min(original, available)) on the old bay
+ *  1) ADJUSTMENT (−original) on the old bay
  *  2) new PRODUCTION_IN with the corrected qty/location
  *  3) mark the original as superseded (excluded from today's feed)
  *
- * If part of the original qty was already loaded out / transferred, reverse
- * only what remains (partial reverse) instead of blocking the correction.
+ * The full original is reversed even when part of it already left the bay:
+ * clamping to the remaining balance would keep the shipped quantity on the
+ * books twice. The old bay may go negative — same signal as a load-out past
+ * zero — and the caller gets a warning.
  * Destination one-size rules match production-in / transfer.
  */
 export async function correctProductionIn(
@@ -665,7 +697,16 @@ export async function correctProductionIn(
         const original = await tx.stockMovement.findUnique({
           where: { id: data.movementId },
           include: {
-            location: { select: { id: true, code: true, nameAr: true, isVirtual: true } },
+            location: {
+              select: {
+                id: true,
+                code: true,
+                nameAr: true,
+                isVirtual: true,
+                allowedGrade: true,
+                expectedClassificationId: true,
+              },
+            },
           },
         });
         if (!original || original.location.isVirtual) {
@@ -697,21 +738,17 @@ export async function correctProductionIn(
           throw new ServiceError("productionCorrectNoChange", "BAD_REQUEST");
         }
 
-        // Reverse at most what is still on the bay. Prior load-outs reduce
-        // available below the original entry — clamp instead of rejecting.
-        // The reverse targets the original's own classification line.
+        const sourceClassificationId = classificationHoldingEntry(original, original.location);
         const sourceAgg = await tx.stockMovement.aggregate({
           where: {
             locationId: original.locationId,
             sizeId,
-            classificationId: original.classificationId,
+            classificationId: sourceClassificationId,
             unit,
           },
           _sum: { quantity: true },
         });
-        const available = new Decimal(sourceAgg._sum.quantity ?? 0);
-        const reverseQty = Decimal.min(oldQty, Decimal.max(available, 0));
-        const partialReverse = reverseQty.lessThan(oldQty);
+        const sourceBefore = new Decimal(sourceAgg._sum.quantity ?? 0);
 
         const dest = await tx.stockLocation.findUnique({
           where: { id: data.locationId },
@@ -748,11 +785,11 @@ export async function correctProductionIn(
               new Decimal(row._sum.quantity ?? 0).greaterThan(0),
             );
 
-            if (sameLocation && unit === "BUNDLE" && reverseQty.greaterThan(0)) {
+            if (sameLocation && unit === "BUNDLE") {
               positive = positive
                 .map((row) => {
                   if (row.sizeId !== sizeId) return row;
-                  const remaining = new Decimal(row._sum.quantity ?? 0).minus(reverseQty);
+                  const remaining = new Decimal(row._sum.quantity ?? 0).minus(oldQty);
                   return { ...row, _sum: { quantity: remaining } };
                 })
                 .filter((row) => new Decimal(row._sum.quantity ?? 0).greaterThan(0));
@@ -786,34 +823,53 @@ export async function correctProductionIn(
           }
         }
 
-        let reverseId: number | null = null;
-        if (reverseQty.greaterThan(0)) {
-          const reverse = await tx.stockMovement.create({
-            data: {
-              locationId: original.locationId,
-              type: "ADJUSTMENT" satisfies StockMovementType,
-              sizeId,
-              grade,
-              classificationId: original.classificationId,
-              quantity: reverseQty.negated().toFixed(3),
-              unit,
-              reason,
-              createdById: userId,
-            },
+        let bundleCount: number | null = null;
+        if (unit === "TON") {
+          const requiresBundleCount = isDualUnit(dest.segment);
+          const candidate = data.bundleCount ?? original.bundleCount;
+          const tonIssue = validateTonEntry({
+            tons: newQuantity.toNumber(),
+            bundleCount: candidate,
+            requiresBundleCount,
+            enforceEntryMax: true,
           });
-          reverseId = reverse.id;
+          if (tonIssue) throw toServiceError(tonIssue);
+          if (requiresBundleCount) bundleCount = candidate ?? null;
         }
+
+        const reverse = await tx.stockMovement.create({
+          data: {
+            locationId: original.locationId,
+            type: "ADJUSTMENT" satisfies StockMovementType,
+            sizeId,
+            grade,
+            classificationId: sourceClassificationId,
+            quantity: oldQty.negated().toFixed(3),
+            unit,
+            reason,
+            createdById: userId,
+          },
+        });
 
         // Destination dedication wins: a B500B bay tags the replacement as
         // B500B; an ordinary first-grade bay rejects leftover B500B. A
-        // classification never crosses grades.
+        // classification never crosses grades. A same-bay fix stays on the
+        // line it was reversed from.
         const replacementClassificationId = inheritClassificationFromLocation(
-          needsSize && original.classificationId != null && dest.allowedGrade === grade
-            ? original.classificationId
-            : null,
+          sameLocation
+            ? sourceClassificationId
+            : needsSize && original.classificationId != null && dest.allowedGrade === grade
+              ? original.classificationId
+              : null,
           dest,
         );
         assertMovementMatchesLocationClassification(dest, replacementClassificationId);
+
+        let sourceAfter = sourceBefore.minus(oldQty);
+        if (sameLocation && replacementClassificationId === sourceClassificationId) {
+          sourceAfter = sourceAfter.plus(newQuantity);
+        }
+        const sourceNegative = sourceAfter.isNegative();
 
         const replacement = await tx.stockMovement.create({
           data: {
@@ -824,6 +880,7 @@ export async function correctProductionIn(
             classificationId: replacementClassificationId,
             quantity: newQuantity.toFixed(3),
             unit,
+            bundleCount,
             shift,
             reason,
             createdById: userId,
@@ -843,18 +900,20 @@ export async function correctProductionIn(
           details: {
             event: "production_in_correct",
             originalMovementId: original.id,
-            reverseMovementId: reverseId,
+            reverseMovementId: reverse.id,
             newMovementId: replacement.id,
             fromLocationId: original.locationId,
             toLocationId: dest.id,
             fromLocationCode: original.location.code,
             toLocationCode: dest.code,
             sizeId,
+            fromClassificationId: sourceClassificationId,
+            toClassificationId: replacementClassificationId,
             previousQuantity: oldQty.toNumber(),
-            reversedQuantity: reverseQty.toNumber(),
-            partialReverse,
+            sourceBalanceAfter: sourceAfter.toNumber(),
             newQuantity: newQuantity.toNumber(),
             unit,
+            bundleCount,
             shift,
             reason,
           },
@@ -862,16 +921,15 @@ export async function correctProductionIn(
 
         return {
           originalMovementId: original.id,
-          reverseMovementId: reverseId,
+          reverseMovementId: reverse.id,
           newMovementId: replacement.id,
-          reversedQuantity: reverseQty.toNumber(),
-          partialReverse,
-          warningKey: partialReverse ? ("productionCorrectPartialReverse" as const) : null,
-          warningParams: partialReverse
+          reversedQuantity: oldQty.toNumber(),
+          sourceBalance: sourceAfter.toNumber(),
+          warningKey: sourceNegative ? ("productionCorrectSourceNegative" as const) : null,
+          warningParams: sourceNegative
             ? {
                 locationName: original.location.nameAr,
-                reversed: reverseQty.toFixed(3),
-                original: oldQty.toFixed(3),
+                balance: sourceAfter.toFixed(unit === "BUNDLE" ? 0 : 3),
               }
             : null,
         };
@@ -886,7 +944,7 @@ export async function correctProductionIn(
       newMovementId: result.newMovementId,
       locationId: data.locationId,
       reversedQuantity: result.reversedQuantity,
-      partialReverse: result.partialReverse,
+      sourceBalance: result.sourceBalance,
     },
     "stock production-in corrected",
   );
@@ -1215,8 +1273,15 @@ export async function recordAdjustment(
         // balance of size X, BUNDLE and TON corrections for a different size
         // are blocked when they would create a new line (current ≤ 0). Legacy
         // wrong-size lines that are already positive may still be counted
-        // down to zero. ISOLATION is multi-size and skips this rule.
-        if (enforcesOneSize(location.segment) && sizeId != null && current.lessThanOrEqualTo(0)) {
+        // down to zero. A count of exactly zero is always allowed: it clears a
+        // leftover line (e.g. negative tons) and can never park a foreign size.
+        // ISOLATION is multi-size and skips this rule.
+        if (
+          enforcesOneSize(location.segment) &&
+          sizeId != null &&
+          current.lessThanOrEqualTo(0) &&
+          !actual.isZero()
+        ) {
           const bundleBalances = await tx.stockMovement.groupBy({
             by: ["sizeId"],
             where: {
@@ -1630,6 +1695,8 @@ export async function listMovements(
 export interface TodayProductionItem extends MovementListItem {
   sizeId: number | null;
   segment: StockLocationSegment;
+  /** Bundles a rebar TON entry covers; null for bundle rows and legacy entries. */
+  bundleCount: number | null;
   /** Which operational day the entry belongs to, relative to right now. */
   operationalDay: "current" | "previous";
 }
@@ -1691,6 +1758,7 @@ export async function listTodayProduction(): Promise<TodayProductionItem[]> {
       classificationName: r.classification?.displayName ?? null,
       quantity: new Decimal(r.quantity).toNumber(),
       unit: r.unit,
+      bundleCount: r.bundleCount ?? null,
       shift,
       operationalDay: isPrevious ? "previous" : "current",
       reason: r.reason,

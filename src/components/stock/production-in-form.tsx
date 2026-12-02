@@ -21,6 +21,13 @@ import { cn } from "@/lib/utils";
 import { createClientIdempotencyKey } from "@/lib/browser-idempotency-key";
 import { formatDecimal, formatInteger } from "@/lib/number-format";
 import { formatDateTime } from "@/lib/date-format";
+import {
+  MAX_TONS_PER_BUNDLE,
+  MIN_TONS_PER_BUNDLE,
+  isTonsPerBundlePlausible,
+  tonsPerBundle,
+  validateTonEntry,
+} from "@/lib/stock-entry-limits";
 import { getTextDirection, type Locale } from "@/i18n/config";
 import {
   Loader2,
@@ -62,6 +69,8 @@ interface TodayEntry {
   segment: Segment;
   quantity: number;
   unit: StockUnit;
+  /** Bundles a rebar TON entry covers (null on bundle rows and legacy entries). */
+  bundleCount: number | null;
   shift: ShiftValue;
   /** Operational day the entry belongs to, as resolved by the server. */
   operationalDay: "current" | "previous";
@@ -143,6 +152,7 @@ export function ProductionInForm({
 }) {
   const t = useTranslations("stock");
   const tEnums = useTranslations("enums");
+  const tErrors = useTranslations("errors");
   const locale = useLocale() as Locale;
   const dir = getTextDirection(locale);
 
@@ -165,6 +175,7 @@ export function ProductionInForm({
   const [unit, setUnit] = useState<StockUnit | "">("");
   const [sizeId, setSizeId] = useState("");
   const [quantity, setQuantity] = useState("");
+  const [bundleCount, setBundleCount] = useState("");
   const [reason, setReason] = useState("");
   const [todayEntries, setTodayEntries] = useState<TodayEntry[]>([]);
   const [correcting, setCorrecting] = useState<TodayEntry | null>(null);
@@ -192,7 +203,7 @@ export function ProductionInForm({
   const [idemKey, setIdemKey] = useState(() => createClientIdempotencyKey());
   useEffect(() => {
     setIdemKey(createClientIdempotencyKey());
-  }, [locationId, unit, sizeId, quantity, graceShift]);
+  }, [locationId, unit, sizeId, quantity, bundleCount, graceShift]);
 
   const showToday = mode === "production";
 
@@ -315,6 +326,11 @@ export function ProductionInForm({
   // Rebar sites need a size for BOTH units; short-bar (ton) never does.
   const needsSize = selected != null && isDualUnitSegment(selected.segment);
   const isBundle = effectiveUnit === "BUNDLE";
+  // Rebar tonnage carries the bundle count it covers (kg-typed-as-tons guard).
+  const needsTonBundles = effectiveUnit === "TON" && needsSize;
+  const perBundle = needsTonBundles
+    ? tonsPerBundle(Number(quantity), Number(bundleCount))
+    : null;
   // GENERAL / GOVERNORATES: lock size. Occupied bay → current balance size;
   // empty bay → expectedSize from location settings. ISOLATION stays free.
   const lockedSize =
@@ -466,6 +482,7 @@ export function ProductionInForm({
     setLocationId(value);
     setUnit("");
     setQuantity("");
+    setBundleCount("");
     const loc = locations.find((l) => String(l.id) === value);
     // Single-size rebar: prefer current balance size, else expectedSize.
     // Multi-size ISOLATION keeps a free choice; short-bar has no size.
@@ -509,6 +526,18 @@ export function ProductionInForm({
       );
       return;
     }
+    if (effectiveUnit === "TON") {
+      const tonIssue = validateTonEntry({
+        tons: qty,
+        bundleCount: needsTonBundles && bundleCount !== "" ? Number(bundleCount) : null,
+        requiresBundleCount: needsTonBundles,
+        enforceEntryMax: mode === "production",
+      });
+      if (tonIssue) {
+        toast.error(tErrors(tonIssue.messageKey, tonIssue.params));
+        return;
+      }
+    }
 
     // Send an explicit shift only during the grace window; otherwise the
     // server derives it from its own clock.
@@ -534,6 +563,7 @@ export function ProductionInForm({
           sizeId: needsSize ? Number(sizeId) : null,
           classificationId: null,
           quantity: qty,
+          bundleCount: needsTonBundles ? Number(bundleCount) : null,
           shift,
           reason,
         }),
@@ -548,6 +578,7 @@ export function ProductionInForm({
       // Keep location/unit/size so consecutive entries at the same bay are
       // fast; clear only the per-entry fields and refocus quantity.
       setQuantity("");
+      setBundleCount("");
       setReason("");
       quantityRef.current?.focus();
       void fetchToday();
@@ -682,6 +713,7 @@ export function ProductionInForm({
                       onClick={() => {
                         setUnit(u);
                         setQuantity("");
+                        setBundleCount("");
                         setTimeout(() => quantityRef.current?.focus(), 100);
                       }}
                     >
@@ -758,6 +790,45 @@ export function ProductionInForm({
               </div>
             )}
 
+            {needsTonBundles && (
+              <div className="space-y-1.5">
+                <Label htmlFor="ton-bundle-count">{t("tonEntryBundleCountLabel")}</Label>
+                <Input
+                  id="ton-bundle-count"
+                  type="number"
+                  inputMode="numeric"
+                  min={1}
+                  step={1}
+                  value={bundleCount}
+                  onChange={(e) => setBundleCount(e.target.value)}
+                  dir="ltr"
+                  className="h-11 text-start text-lg font-semibold tabular-nums"
+                  disabled={!selected}
+                />
+                {perBundle != null && (
+                  <p
+                    className={cn(
+                      "text-xs",
+                      isTonsPerBundlePlausible(perBundle)
+                        ? "text-muted-foreground"
+                        : "font-medium text-rose-700",
+                    )}
+                  >
+                    {t("tonsPerBundlePreview", { value: formatDecimal(perBundle, 3) })}
+                    {!isTonsPerBundlePlausible(perBundle) && (
+                      <>
+                        {" — "}
+                        {t("tonsPerBundleOutOfRangeHint", {
+                          min: formatDecimal(MIN_TONS_PER_BUNDLE, 1),
+                          max: formatDecimal(MAX_TONS_PER_BUNDLE, 1),
+                        })}
+                      </>
+                    )}
+                  </p>
+                )}
+              </div>
+            )}
+
             <div className="space-y-1.5">
               <Label htmlFor="reason">{t("notesOptional")}</Label>
               <Textarea
@@ -805,7 +876,8 @@ export function ProductionInForm({
                 !selected ||
                 !effectiveUnit ||
                 !quantity ||
-                (needsSize && !sizeId)
+                (needsSize && !sizeId) ||
+                (needsTonBundles && !bundleCount)
               }
             >
               {submitting && <Loader2 className="animate-spin" />}
@@ -1140,6 +1212,11 @@ function ProductionEntryRow({
             {qtyLabel}
           </span>
           <span className="text-[11px] font-medium">{tEnums(`stockUnit.${e.unit}`)}</span>
+          {e.unit === "TON" && e.bundleCount != null && (
+            <span className="text-[11px] tabular-nums opacity-75">
+              ({t("shiftBundles", { count: formatInteger(e.bundleCount) })})
+            </span>
+          )}
         </div>
       </div>
     </li>

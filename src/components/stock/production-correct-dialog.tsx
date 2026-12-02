@@ -24,8 +24,17 @@ import {
 } from "@/components/ui/select";
 import { Loader2 } from "lucide-react";
 import { formatDecimal, formatInteger } from "@/lib/number-format";
+import {
+  MAX_TONS_PER_BUNDLE,
+  MIN_TONS_PER_BUNDLE,
+  isTonsPerBundlePlausible,
+  tonsPerBundle,
+  validateTonEntry,
+} from "@/lib/stock-entry-limits";
+import { cn } from "@/lib/utils";
 import { getTextDirection, type Locale } from "@/i18n/config";
 import {
+  isDualUnitSegment,
   segmentTrackedUnits,
   type Segment,
   type StockUnit,
@@ -40,6 +49,8 @@ export interface CorrectableEntry {
   classificationName?: string | null;
   quantity: number;
   unit: StockUnit;
+  /** Bundles the original TON entry covers, when recorded. */
+  bundleCount?: number | null;
   segment: Segment;
 }
 
@@ -64,11 +75,13 @@ export function ProductionCorrectDialog({
 }) {
   const t = useTranslations("stock");
   const tEnums = useTranslations("enums");
+  const tErrors = useTranslations("errors");
   const locale = useLocale() as Locale;
   const dir = getTextDirection(locale);
 
   const [locationId, setLocationId] = useState("");
   const [quantity, setQuantity] = useState("");
+  const [bundleCount, setBundleCount] = useState("");
   const [reason, setReason] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -80,8 +93,16 @@ export function ProductionCorrectDialog({
         ? String(Math.round(entry.quantity))
         : String(entry.quantity),
     );
+    setBundleCount(entry.bundleCount != null ? String(entry.bundleCount) : "");
     setReason("");
   }, [entry, open]);
+
+  const destSegment = locations.find((l) => String(l.id) === locationId)?.segment;
+  const needsTonBundles =
+    entry?.unit === "TON" && destSegment != null && isDualUnitSegment(destSegment);
+  const perBundle = needsTonBundles
+    ? tonsPerBundle(Number(quantity), Number(bundleCount))
+    : null;
 
   const locationItems = useMemo(() => {
     if (!entry) return [];
@@ -116,6 +137,18 @@ export function ProductionCorrectDialog({
       toast.error(t("selectStockLocation"));
       return;
     }
+    if (entry.unit === "TON") {
+      const tonIssue = validateTonEntry({
+        tons: qty,
+        bundleCount: needsTonBundles && bundleCount !== "" ? Number(bundleCount) : null,
+        requiresBundleCount: needsTonBundles,
+        enforceEntryMax: true,
+      });
+      if (tonIssue) {
+        toast.error(tErrors(tonIssue.messageKey, tonIssue.params));
+        return;
+      }
+    }
     if (reason.trim().length < 5) {
       toast.error(t("adjustReasonMinLength"));
       return;
@@ -130,6 +163,7 @@ export function ProductionCorrectDialog({
           movementId: entry.id,
           locationId: Number(locationId),
           quantity: qty,
+          bundleCount: needsTonBundles ? Number(bundleCount) : null,
           reason: reason.trim(),
         }),
       });
@@ -209,6 +243,44 @@ export function ProductionCorrectDialog({
               />
             </div>
 
+            {needsTonBundles && (
+              <div className="space-y-1.5">
+                <Label htmlFor="correct-bundles">{t("tonEntryBundleCountLabel")}</Label>
+                <Input
+                  id="correct-bundles"
+                  type="number"
+                  inputMode="numeric"
+                  step="1"
+                  min="1"
+                  value={bundleCount}
+                  onChange={(e) => setBundleCount(e.target.value)}
+                  className="tabular-nums"
+                  dir="ltr"
+                />
+                {perBundle != null && (
+                  <p
+                    className={cn(
+                      "text-xs",
+                      isTonsPerBundlePlausible(perBundle)
+                        ? "text-muted-foreground"
+                        : "font-medium text-rose-700",
+                    )}
+                  >
+                    {t("tonsPerBundlePreview", { value: formatDecimal(perBundle, 3) })}
+                    {!isTonsPerBundlePlausible(perBundle) && (
+                      <>
+                        {" — "}
+                        {t("tonsPerBundleOutOfRangeHint", {
+                          min: formatDecimal(MIN_TONS_PER_BUNDLE, 1),
+                          max: formatDecimal(MAX_TONS_PER_BUNDLE, 1),
+                        })}
+                      </>
+                    )}
+                  </p>
+                )}
+              </div>
+            )}
+
             <div className="space-y-1.5">
               <Label htmlFor="correct-reason">{t("correctEntryReason")}</Label>
               <Textarea
@@ -229,7 +301,7 @@ export function ProductionCorrectDialog({
               >
                 {t("correctEntryCancel")}
               </Button>
-              <Button type="submit" disabled={submitting}>
+              <Button type="submit" disabled={submitting || (needsTonBundles && !bundleCount)}>
                 {submitting && <Loader2 className="me-2 h-4 w-4 animate-spin" />}
                 {t("correctEntrySubmit")}
               </Button>

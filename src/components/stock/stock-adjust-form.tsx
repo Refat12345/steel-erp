@@ -74,6 +74,13 @@ export function StockAdjustForm() {
   const [sizeId, setSizeId] = useState("");
   const [actual, setActual] = useState("");
   const [reason, setReason] = useState("");
+  // Zeroing a leftover line of another size: size and unit come from the line,
+  // and the only count the server accepts for it is zero.
+  const [residue, setResidue] = useState<{
+    sizeId: number;
+    sizeName: string;
+    unit: StockUnit;
+  } | null>(null);
 
   const fetchData = useCallback(async () => {
     setLoading(true);
@@ -136,9 +143,11 @@ export function StockAdjustForm() {
   const dual = selected?.isDualUnit ?? false;
   // Rebar sites let the user pick which balance to correct; short-bar is TON.
   const effectiveUnit: StockUnit | "" = selected
-    ? dual
-      ? unit
-      : "TON"
+    ? residue
+      ? residue.unit
+      : dual
+        ? unit
+        : "TON"
     : "";
   const isBundle = effectiveUnit === "BUNDLE";
   // Rebar needs a size for both units; short-bar carries no size.
@@ -159,6 +168,7 @@ export function StockAdjustForm() {
   }, [selected]);
   const sizeLocked = currentSize != null;
   const lockedSizeLabel = currentSize?.displayName ?? "";
+  const targetSizeId = residue ? String(residue.sizeId) : sizeId;
 
   useEffect(() => {
     if (!sizeLocked || !currentSize) return;
@@ -188,6 +198,20 @@ export function StockAdjustForm() {
     : null;
   const selectedClassificationId: number | null = lockedClassification?.id ?? null;
 
+  // Lines of another size that the size lock hides (e.g. tons left after that
+  // size's bundles were loaded out). Only lines on the bay's own
+  // classification are reachable — the server inherits the dedication.
+  const residueLines = useMemo(() => {
+    if (!selected || !currentSize) return [];
+    return selected.lines.filter(
+      (l) =>
+        l.sizeId != null &&
+        l.sizeId !== currentSize.id &&
+        l.classificationId === selectedClassificationId &&
+        l.quantity !== 0,
+    );
+  }, [selected, currentSize, selectedClassificationId]);
+
   // Current system balance for the chosen (location, size, classification,
   // unit) line — the physical count corrects exactly one line.
   const currentQty = useMemo(() => {
@@ -196,15 +220,15 @@ export function StockAdjustForm() {
       const line = selected.lines.find((l) => l.unit === effectiveUnit && l.sizeId == null);
       return line?.quantity ?? 0;
     }
-    if (!sizeId) return null;
+    if (!targetSizeId) return null;
     const line = selected.lines.find(
       (l) =>
         l.unit === effectiveUnit &&
-        l.sizeId === Number(sizeId) &&
+        l.sizeId === Number(targetSizeId) &&
         l.classificationId === selectedClassificationId,
     );
     return line?.quantity ?? 0;
-  }, [selected, sizeId, effectiveUnit, needsSize, selectedClassificationId]);
+  }, [selected, targetSizeId, effectiveUnit, needsSize, selectedClassificationId]);
 
   const parsedActual = actual === "" ? null : Number(actual);
   const delta =
@@ -217,6 +241,7 @@ export function StockAdjustForm() {
     setLocationId(value);
     setUnit("");
     setActual("");
+    setResidue(null);
     const loc = balances.find((b) => String(b.locationId) === value);
     if (loc && segmentEnforcesOneSize(loc.segment)) {
       const line = loc.lines.find(
@@ -231,6 +256,21 @@ export function StockAdjustForm() {
     }
   }
 
+  function startResidueZeroing(line: BalanceLine) {
+    if (line.sizeId == null) return;
+    setResidue({
+      sizeId: line.sizeId,
+      sizeName: line.sizeName ?? String(line.sizeId),
+      unit: line.unit,
+    });
+    setActual("0");
+  }
+
+  function cancelResidueZeroing() {
+    setResidue(null);
+    setActual("");
+  }
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!selected) return;
@@ -242,11 +282,15 @@ export function StockAdjustForm() {
       toast.error(t("enterActualQuantity"));
       return;
     }
-    if (needsSize && !sizeId) {
+    if (needsSize && !targetSizeId) {
       toast.error(t("sizeRequiredForLocation"));
       return;
     }
-    if (sizeLocked && currentSize && Number(sizeId) !== currentSize.id) {
+    if (residue && parsedActual !== 0) {
+      toast.error(t("residueSizeHint"));
+      return;
+    }
+    if (!residue && sizeLocked && currentSize && Number(sizeId) !== currentSize.id) {
       toast.error(
         t("locationSizeMustMatchExpectedToast", {
           size: currentSize.displayName,
@@ -275,7 +319,7 @@ export function StockAdjustForm() {
         body: JSON.stringify({
           locationId: selected.locationId,
           unit: effectiveUnit,
-          sizeId: needsSize ? Number(sizeId) : null,
+          sizeId: needsSize ? Number(targetSizeId) : null,
           classificationId: needsSize ? selectedClassificationId : null,
           actualQuantity: parsedActual,
           reason,
@@ -291,6 +335,7 @@ export function StockAdjustForm() {
       toast.success(t("adjustSuccess", { delta: deltaStr }));
       setActual("");
       setReason("");
+      setResidue(null);
       await fetchData();
     } catch {
       toast.error(t("errorConnection"));
@@ -344,7 +389,60 @@ export function StockAdjustForm() {
             </Select>
           </div>
 
-          {selected && dual && (
+          {residue ? (
+            <div className="space-y-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-amber-950">
+              <p className="text-sm font-semibold">{t("residueModeTitle")}</p>
+              <p className="text-xs">
+                {t("residueModeHint", {
+                  size: residue.sizeName,
+                  unit: tEnums(`stockUnit.${residue.unit}`),
+                })}
+              </p>
+              <Button type="button" size="sm" variant="outline" onClick={cancelResidueZeroing}>
+                {t("residueModeCancel")}
+              </Button>
+            </div>
+          ) : (
+            residueLines.length > 0 && (
+              <div className="space-y-2 rounded-md border border-dashed px-3 py-2">
+                <div>
+                  <p className="text-sm font-medium">{t("residueLinesTitle")}</p>
+                  <p className="text-xs text-muted-foreground">{t("residueLinesHint")}</p>
+                </div>
+                <ul className="space-y-1.5">
+                  {residueLines.map((l, i) => (
+                    <li
+                      key={`${l.sizeId}-${l.unit}-${i}`}
+                      className="flex items-center justify-between gap-2 text-sm"
+                    >
+                      <span>
+                        {l.sizeName}
+                        <span
+                          className={cn(
+                            "ms-2 tabular-nums",
+                            l.quantity < 0 ? "text-rose-700" : "text-muted-foreground",
+                          )}
+                          dir="ltr"
+                        >
+                          {fmt(l.quantity)} {tEnums(`stockUnit.${l.unit}`)}
+                        </span>
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => startResidueZeroing(l)}
+                      >
+                        {t("residueZero")}
+                      </Button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )
+          )}
+
+          {selected && dual && !residue && (
             <div className="space-y-1.5">
               <Label>{t("adjustUnitRequired")}</Label>
               <div className="flex gap-2">
@@ -369,7 +467,14 @@ export function StockAdjustForm() {
           {needsSize && effectiveUnit && (
             <div className="space-y-1.5">
               <Label>{t("sizeRequired")}</Label>
-              {sizeLocked ? (
+              {residue ? (
+                <>
+                  <div className="flex h-9 items-center rounded-md border bg-muted/40 px-3 text-sm font-medium">
+                    {residue.sizeName}
+                  </div>
+                  <p className="text-xs text-muted-foreground">{t("residueSizeHint")}</p>
+                </>
+              ) : sizeLocked ? (
                 <>
                   <div className="flex h-9 items-center rounded-md border bg-muted/40 px-3 text-sm font-medium">
                     {lockedSizeLabel}
@@ -456,7 +561,7 @@ export function StockAdjustForm() {
                 onChange={(e) => setActual(e.target.value)}
                 dir="ltr"
                 className="text-start"
-                disabled={!selected || (needsSize && !sizeId)}
+                disabled={!selected || (needsSize && !targetSizeId) || residue != null}
               />
             </div>
           )}
@@ -497,7 +602,7 @@ export function StockAdjustForm() {
               !selected ||
               !effectiveUnit ||
               actual === "" ||
-              (needsSize && !sizeId)
+              (needsSize && !targetSizeId)
             }
           >
             {submitting && <Loader2 className="animate-spin" />}

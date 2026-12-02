@@ -41,7 +41,7 @@ export async function POST(req: NextRequest) {
       reverseMovementId: result.reverseMovementId,
       newMovementId: result.newMovementId,
       reversedQuantity: result.reversedQuantity,
-      partialReverse: result.partialReverse,
+      sourceBalance: result.sourceBalance,
       warning,
     });
   } catch (e) {
