@@ -25,6 +25,14 @@ export const productionInSchema = z.object({
   quantity: z
     .number({ message: "quantityRequired" })
     .positive("quantityMustBePositive"),
+  // Bundles a TON entry covers. Required for rebar tonnage, ignored otherwise —
+  // the service enforces the rule and the tons-per-bundle bounds.
+  bundleCount: z
+    .number()
+    .int("bundleCountMustBeInteger")
+    .positive("tonEntryBundleCountRequired")
+    .nullable()
+    .optional(),
   // Work shift the entry belongs to (production only). Normally omitted — the
   // server derives it from its own clock. Sent explicitly only during the
   // grace window right after a shift boundary, when the clerk may assign the
@@ -123,6 +131,13 @@ export const correctProductionInSchema = z.object({
   quantity: z
     .number({ message: "quantityRequired" })
     .positive("quantityMustBePositive"),
+  // Corrected bundle count for a rebar TON entry; omitted keeps the original's.
+  bundleCount: z
+    .number()
+    .int("bundleCountMustBeInteger")
+    .positive("tonEntryBundleCountRequired")
+    .nullable()
+    .optional(),
   reason: z
     .string({ message: "correctionReasonRequired" })
     .trim()

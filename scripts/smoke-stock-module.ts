@@ -131,6 +131,7 @@ async function main() {
           unit: "TON",
           sizeId,
           quantity: 5.5,
+          bundleCount: 3,
           reason: "smoke-ton",
         },
         admin.id,

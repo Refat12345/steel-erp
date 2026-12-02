@@ -617,6 +617,10 @@ model StockMovement {
   /// stored in this Decimal column; tons use up to 3 decimals.
   quantity         Decimal           @db.Decimal(12, 3)
   unit             StockUnit
+  /// Bundles covered by a hand-typed TON entry (production-in / opening balance
+  /// on rebar sites). Used to reject kilograms typed as tons. Null on every
+  /// other row, including ton entries recorded before the column existed.
+  bundleCount      Int?              @map("bundle_count")
   /// Links the two rows of a single transfer (TRANSFER_OUT + TRANSFER_IN).
   transferGroupId  String?           @map("transfer_group_id")
   /// Set for LOAD_OUT rows — the internal weigh session that produced it.

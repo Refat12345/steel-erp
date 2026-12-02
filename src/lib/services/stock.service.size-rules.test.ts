@@ -454,6 +454,88 @@ describe("recordAdjustment — expectedSize on empty bay", () => {
     // one-size branch only runs when current ≤ 0
     expect(mockPrisma.stockMovement.groupBy).not.toHaveBeenCalled();
   });
+
+  it("zeroes a negative leftover line of another size on an occupied bay", async () => {
+    const loc = generalLocation();
+    mockPrisma.stockLocation.findUnique.mockResolvedValue(loc);
+    // Tons of 12mm left negative after its bundles were loaded out; the bay
+    // now holds 10mm bundles.
+    mockPrisma.stockMovement.aggregate.mockResolvedValue({
+      _sum: { quantity: -66.385 },
+    });
+    mockPrisma.stockMovement.groupBy.mockResolvedValue([
+      { sizeId: SIZE_10.id, _sum: { quantity: 5 } },
+    ]);
+
+    const result = await recordAdjustment(
+      {
+        locationId: loc.id,
+        unit: "TON",
+        sizeId: SIZE_12.id,
+        actualQuantity: 0,
+        reason: "تصفير رصيد متبقٍ",
+      },
+      USER_ID,
+    );
+
+    expect(result.delta).toBe(66.385);
+    expect(mockPrisma.stockMovement.create.mock.calls[0][0].data).toMatchObject({
+      type: "ADJUSTMENT",
+      sizeId: SIZE_12.id,
+      unit: "TON",
+      quantity: "66.385",
+    });
+  });
+
+  it("still blocks a non-zero count for another size on an occupied bay", async () => {
+    const loc = generalLocation();
+    mockPrisma.stockLocation.findUnique.mockResolvedValue(loc);
+    mockPrisma.stockMovement.aggregate.mockResolvedValue({
+      _sum: { quantity: -66.385 },
+    });
+    mockPrisma.stockMovement.groupBy.mockResolvedValue([
+      { sizeId: SIZE_10.id, _sum: { quantity: 5 } },
+    ]);
+
+    await expect(
+      recordAdjustment(
+        {
+          locationId: loc.id,
+          unit: "TON",
+          sizeId: SIZE_12.id,
+          actualQuantity: 4,
+          reason: "count-wrong-size",
+        },
+        USER_ID,
+      ),
+    ).rejects.toMatchObject({
+      messageKey: "locationHasOtherSizeCorrectFirst",
+      params: { locationName: loc.nameAr, sizeName: SIZE_10.displayName },
+    });
+    expect(mockPrisma.stockMovement.create).not.toHaveBeenCalled();
+  });
+
+  it("zeroes a negative leftover on an empty bay reserved for another size", async () => {
+    const loc = generalLocation();
+    mockPrisma.stockLocation.findUnique.mockResolvedValue(loc);
+    mockPrisma.stockMovement.aggregate.mockResolvedValue({
+      _sum: { quantity: -20 },
+    });
+    mockPrisma.stockMovement.groupBy.mockResolvedValue([]);
+
+    const result = await recordAdjustment(
+      {
+        locationId: loc.id,
+        unit: "TON",
+        sizeId: SIZE_12.id,
+        actualQuantity: 0,
+        reason: "تصفير رصيد متبقٍ",
+      },
+      USER_ID,
+    );
+
+    expect(result.delta).toBe(20);
+  });
 });
 
 // ── Production-in correct ───────────────────────────────────────────────────
@@ -475,6 +557,8 @@ describe("correctProductionIn — destination one-size", () => {
       code: "A1",
       nameAr: "A1 أمامية",
       isVirtual: false,
+      allowedGrade: "FIRST" as const,
+      expectedClassificationId: null as number | null,
     },
   };
 
@@ -546,7 +630,40 @@ describe("correctProductionIn — destination one-size", () => {
     });
   });
 
-  it("partially reverses when remaining balance is below the original entry", async () => {
+  it("reverses the whole entry when part of it was already loaded out", async () => {
+    // 10 entered, a truck took 4, 6 left. The entry should have been 8, so
+    // the bay must end at 8 − 4 = 4 — not 8.
+    const loc = generalLocation();
+    mockPrisma.stockMovement.findUnique.mockResolvedValue({ ...original, quantity: 10 });
+    mockPrisma.stockMovement.aggregate.mockResolvedValue({
+      _sum: { quantity: 6 },
+    });
+    mockPrisma.stockLocation.findUnique.mockResolvedValue(loc);
+    mockPrisma.stockMovement.groupBy.mockResolvedValue([
+      { sizeId: SIZE_10.id, _sum: { quantity: 6 } },
+    ]);
+    mockPrisma.stockMovement.update.mockResolvedValue({});
+
+    const result = await correctProductionIn(
+      {
+        movementId: original.id,
+        locationId: loc.id,
+        quantity: 8,
+        reason: "already-loaded",
+      },
+      USER_ID,
+    );
+
+    expect(result.reversedQuantity).toBe(10);
+    expect(result.sourceBalance).toBe(4);
+    expect(result.warningKey).toBeNull();
+    expect(mockPrisma.stockMovement.create).toHaveBeenCalledTimes(2);
+    expect(mockPrisma.stockMovement.create.mock.calls[0][0].data.quantity).toBe("-10.000");
+    expect(mockPrisma.stockMovement.create.mock.calls[1][0].data.quantity).toBe("8.000");
+  });
+
+  it("warns when more left the bay than the corrected quantity", async () => {
+    // 4 entered, trucks took 3, then the entry is corrected down to 2.
     const loc = generalLocation();
     mockPrisma.stockMovement.findUnique.mockResolvedValue(original);
     mockPrisma.stockMovement.aggregate.mockResolvedValue({
@@ -562,18 +679,162 @@ describe("correctProductionIn — destination one-size", () => {
       {
         movementId: original.id,
         locationId: loc.id,
-        quantity: 3,
-        reason: "already-loaded",
+        quantity: 2,
+        reason: "over-loaded",
       },
       USER_ID,
     );
 
-    expect(result.partialReverse).toBe(true);
-    expect(result.reversedQuantity).toBe(1);
-    expect(result.warningKey).toBe("productionCorrectPartialReverse");
-    expect(mockPrisma.stockMovement.create).toHaveBeenCalledTimes(2);
-    expect(mockPrisma.stockMovement.create.mock.calls[0][0].data.quantity).toBe("-1.000");
-    expect(mockPrisma.stockMovement.create.mock.calls[1][0].data.quantity).toBe("3.000");
+    expect(result.sourceBalance).toBe(-1);
+    expect(result.warningKey).toBe("productionCorrectSourceNegative");
+    expect(result.warningParams).toEqual({ locationName: "A1 أمامية", balance: "-1" });
+    expect(mockPrisma.stockMovement.create.mock.calls[0][0].data.quantity).toBe("-4.000");
+  });
+
+  it("warns on the old bay when moving an entry whose stock already left", async () => {
+    const dest = generalLocation({ id: 33, code: "B3", nameAr: "B3" });
+    mockPrisma.stockMovement.findUnique.mockResolvedValue(original);
+    mockPrisma.stockMovement.aggregate.mockResolvedValue({
+      _sum: { quantity: 1 },
+    });
+    mockPrisma.stockLocation.findUnique.mockResolvedValue(dest);
+    mockPrisma.stockMovement.groupBy.mockResolvedValue([]);
+    mockPrisma.stockMovement.update.mockResolvedValue({});
+
+    const result = await correctProductionIn(
+      {
+        movementId: original.id,
+        locationId: dest.id,
+        quantity: 4,
+        reason: "wrong-bay",
+      },
+      USER_ID,
+    );
+
+    expect(result.sourceBalance).toBe(-3);
+    expect(result.warningParams).toEqual({ locationName: "A1 أمامية", balance: "-3" });
+    expect(mockPrisma.stockMovement.create.mock.calls[0][0].data).toMatchObject({
+      locationId: 22,
+      quantity: "-4.000",
+    });
+    expect(mockPrisma.stockMovement.create.mock.calls[1][0].data).toMatchObject({
+      locationId: 33,
+      quantity: "4.000",
+    });
+  });
+});
+
+describe("correctProductionIn — bay classification changed after the entry", () => {
+  const ordinaryEntry = {
+    id: 56,
+    type: "PRODUCTION_IN" as const,
+    locationId: 22,
+    sizeId: SIZE_10.id,
+    grade: "FIRST" as const,
+    classificationId: null as number | null,
+    quantity: 10,
+    unit: "BUNDLE" as const,
+    shift: "MORNING" as const,
+    supersededById: null,
+    location: {
+      id: 22,
+      code: "A1",
+      nameAr: "A1 أمامية",
+      isVirtual: false,
+      allowedGrade: "FIRST" as const,
+      expectedClassificationId: null as number | null,
+    },
+  };
+
+  it("reverses from the B500B line after the bay was dedicated", async () => {
+    // Entered as ordinary; dedicating A1 moved the 10 bundles to B500B.
+    const entry = {
+      ...ordinaryEntry,
+      location: { ...ordinaryEntry.location, expectedClassificationId: CLASS_B500B.id },
+    };
+    const loc = generalLocation({
+      expectedClassificationId: CLASS_B500B.id,
+      expectedClassification: CLASS_B500B,
+    });
+    mockPrisma.stockMovement.findUnique.mockResolvedValue(entry);
+    mockPrisma.stockMovement.aggregate.mockResolvedValue({
+      _sum: { quantity: 10 },
+    });
+    mockPrisma.stockLocation.findUnique.mockResolvedValue(loc);
+    mockPrisma.stockMovement.groupBy.mockResolvedValue([
+      { sizeId: SIZE_10.id, _sum: { quantity: 10 } },
+    ]);
+    mockPrisma.stockMovement.update.mockResolvedValue({});
+
+    const result = await correctProductionIn(
+      { movementId: entry.id, locationId: loc.id, quantity: 8, reason: "count-fix" },
+      USER_ID,
+    );
+
+    expect(mockPrisma.stockMovement.aggregate.mock.calls[0][0].where).toMatchObject({
+      locationId: 22,
+      classificationId: CLASS_B500B.id,
+    });
+    expect(mockPrisma.stockMovement.create.mock.calls[0][0].data).toMatchObject({
+      type: "ADJUSTMENT",
+      classificationId: CLASS_B500B.id,
+      quantity: "-10.000",
+    });
+    expect(mockPrisma.stockMovement.create.mock.calls[1][0].data).toMatchObject({
+      type: "PRODUCTION_IN",
+      classificationId: CLASS_B500B.id,
+      quantity: "8.000",
+    });
+    expect(result.sourceBalance).toBe(8);
+    expect(result.warningKey).toBeNull();
+  });
+
+  it("reverses from the ordinary line after the bay's B500B dedication was removed", async () => {
+    const entry = { ...ordinaryEntry, classificationId: CLASS_B500B.id };
+    const loc = generalLocation();
+    mockPrisma.stockMovement.findUnique.mockResolvedValue(entry);
+    mockPrisma.stockMovement.aggregate.mockResolvedValue({
+      _sum: { quantity: 10 },
+    });
+    mockPrisma.stockLocation.findUnique.mockResolvedValue(loc);
+    mockPrisma.stockMovement.groupBy.mockResolvedValue([
+      { sizeId: SIZE_10.id, _sum: { quantity: 10 } },
+    ]);
+    mockPrisma.stockMovement.update.mockResolvedValue({});
+
+    const result = await correctProductionIn(
+      { movementId: entry.id, locationId: loc.id, quantity: 8, reason: "count-fix" },
+      USER_ID,
+    );
+
+    expect(mockPrisma.stockMovement.aggregate.mock.calls[0][0].where).toMatchObject({
+      classificationId: null,
+    });
+    expect(mockPrisma.stockMovement.create.mock.calls[0][0].data.classificationId).toBeNull();
+    expect(mockPrisma.stockMovement.create.mock.calls[1][0].data.classificationId).toBeNull();
+    expect(result.sourceBalance).toBe(8);
+  });
+
+  it("keeps rejecting B500B stock moved onto an ordinary bay", async () => {
+    const entry = {
+      ...ordinaryEntry,
+      classificationId: CLASS_B500B.id,
+      location: { ...ordinaryEntry.location, expectedClassificationId: CLASS_B500B.id },
+    };
+    const dest = generalLocation({ id: 33, code: "B3", nameAr: "B3" });
+    mockPrisma.stockMovement.findUnique.mockResolvedValue(entry);
+    mockPrisma.stockMovement.aggregate.mockResolvedValue({
+      _sum: { quantity: 10 },
+    });
+    mockPrisma.stockLocation.findUnique.mockResolvedValue(dest);
+    mockPrisma.stockMovement.groupBy.mockResolvedValue([]);
+
+    await expect(
+      correctProductionIn(
+        { movementId: entry.id, locationId: dest.id, quantity: 10, reason: "wrong-bay" },
+        USER_ID,
+      ),
+    ).rejects.toMatchObject({ messageKey: "locationMustStayUnclassified" });
   });
 });
 
