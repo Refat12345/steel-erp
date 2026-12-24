@@ -431,6 +431,7 @@
   "dashboard": {
     "title": "Dashboard",
     "live": "Live",
+    "notUpdating": "Not updating",
     "lastUpdated": "Updated {time}",
     "periodNote": "Achievement cards use the operating day 08:00 → 08:00",
     "errorLoad": "Could not load indicators",
