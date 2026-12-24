@@ -46,10 +46,12 @@ import {
   BarChart3,
   CheckCircle2,
   Gauge,
+  Loader2,
   MapPin,
   Minus,
   Package,
   PieChart as PieIcon,
+  RotateCcw,
   // Sparkles, // used by FactoryPulseBanner (temporarily hidden)
   Timer,
   TrendingDown,
@@ -60,6 +62,7 @@ import {
   Weight,
 } from "lucide-react";
 
+import { Button } from "@/components/ui/button";
 import {
   Card,
   CardContent,
@@ -114,6 +117,7 @@ interface FactoryPulse {
 
 interface OwnerStats {
   period: Period;
+  generatedAt: string;
   analyticsStartDate: string | null;
   kpis: {
     completedTrucks: number;
@@ -240,6 +244,8 @@ function materialKindLabel(
 }
 
 const LIVE_REFRESH_MS = 60_000;
+/** A hung request must count as a failed refresh, not keep the badge "live". */
+const REQUEST_TIMEOUT_MS = 30_000;
 
 /** HH:MM:SS with latin digits for the live "last updated" badge. */
 const timeFormatter = new Intl.DateTimeFormat("en-GB-u-nu-latn", {
@@ -587,6 +593,43 @@ function EmptyState({ label }: { label: string }) {
   );
 }
 
+/**
+ * Replaces the cards and charts when a load fails with no figures on
+ * screen — empty charts there would read as "no activity".
+ */
+function LoadErrorPanel({
+  message,
+  retrying,
+  onRetry,
+}: {
+  message: string;
+  retrying: boolean;
+  onRetry: () => void;
+}) {
+  const tCommon = useTranslations("common");
+  return (
+    <Card className="dash-panel shadow-none">
+      <CardContent className="flex flex-col items-center gap-4 py-12 text-center">
+        <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-destructive/10 text-destructive">
+          <AlertTriangle className="h-6 w-6" />
+        </div>
+        <p role="alert" className="text-sm font-semibold text-foreground">
+          {message}
+        </p>
+        <Button
+          variant="outline"
+          size="lg"
+          onClick={onRetry}
+          disabled={retrying}
+        >
+          {retrying ? <Loader2 className="animate-spin" /> : <RotateCcw />}
+          {tCommon("retry")}
+        </Button>
+      </CardContent>
+    </Card>
+  );
+}
+
 // ─── Period Toggle ─────────────────────────────────────────────────────
 
 function PeriodToggle({
@@ -760,6 +803,11 @@ export function ChartsSection() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
+  // True while the latest refresh attempt failed: the figures on screen are
+  // the last good snapshot, so the badge must stop claiming to be live.
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  // Bumped by the retry button to re-run the fetch effect on demand.
+  const [retryCount, setRetryCount] = useState(0);
   const periodLabel = t(`period.${period}`);
   const tonsUnit = t("units.tons");
 
@@ -776,6 +824,13 @@ export function ChartsSection() {
     setPeriod(next);
   }
 
+  // `error` is deliberately kept: the error panel stays in place with a
+  // busy button instead of flashing the skeletons on every attempt.
+  function handleRetry() {
+    setLoading(true);
+    setRetryCount((n) => n + 1);
+  }
+
   useEffect(() => {
     let cancelled = false;
     let initialLoad = true;
@@ -783,39 +838,55 @@ export function ChartsSection() {
     function load() {
       const silent = !initialLoad;
       initialLoad = false;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
       // no-store: stats must never be served from the browser HTTP cache —
       // stale JSON here made the dashboard show old data until a hard refresh.
       fetch(`/api/dashboard/operations-stats?period=${period}`, {
         cache: "no-store",
+        signal: controller.signal,
       })
         .then((r) => r.json())
         .then((j: ApiResponse) => {
           if (cancelled) return;
           if (!j.success) {
             // Silent refresh failures keep the last good snapshot on
-            // screen instead of flashing an error over live data.
+            // screen; the badge switches to its "not updating" state.
+            setRefreshFailed(true);
             if (!silent) setError(t("errorLoad"));
             return;
           }
           setError(null);
+          setRefreshFailed(false);
           setData(j.data);
-          setLastUpdated(new Date());
+          setLastUpdated(new Date(j.data.owner.generatedAt));
         })
         .catch(() => {
-          if (!cancelled && !silent) setError(t("errorNetwork"));
+          if (cancelled) return;
+          setRefreshFailed(true);
+          if (!silent) setError(t("errorNetwork"));
         })
         .finally(() => {
+          clearTimeout(timeout);
           if (!cancelled) setLoading(false);
         });
     }
 
+    // Browsers pause timers in background tabs and on locked phones, so
+    // refresh as soon as the page is looked at again.
+    function handleVisibilityChange() {
+      if (document.visibilityState === "visible") load();
+    }
+
     load();
     const timer = setInterval(load, LIVE_REFRESH_MS);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
       cancelled = true;
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [period, t]);
+  }, [period, t, retryCount]);
 
   const owner = data?.owner;
   const ops = data?.ops;
@@ -888,43 +959,64 @@ export function ChartsSection() {
     },
   ];
 
+  // ── Header: live badge + period toggle ───────────────────────────────
+  const header = (
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+        <span
+          className="dash-live-badge inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-[11px] font-semibold"
+          data-stale={refreshFailed || undefined}
+        >
+          {refreshFailed ? (
+            <span className="h-2 w-2 rounded-full bg-[var(--status-pending)]" />
+          ) : (
+            <span className="relative flex h-2 w-2">
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[var(--status-active)] opacity-75" />
+              <span className="relative inline-flex h-2 w-2 rounded-full bg-[var(--status-active)]" />
+            </span>
+          )}
+          {refreshFailed ? t("notUpdating") : t("live")}
+          {lastUpdated && (
+            <span className="font-normal text-muted-foreground tabular-nums">
+              {t("lastUpdated", { time: timeFormatter.format(lastUpdated) })}
+            </span>
+          )}
+        </span>
+        <p className="text-xs text-muted-foreground">
+          {t("periodNote")}
+        </p>
+      </div>
+      <PeriodToggle
+        value={period}
+        onChange={handlePeriodChange}
+        disabled={loading}
+      />
+    </div>
+  );
+
+  // The load failed and there are no figures to show: render the error
+  // alone. The next successful load (retry button or the 60 s refresh)
+  // clears `error` and brings the dashboard back.
+  if (error && !owner) {
+    return (
+      <div className="space-y-10">
+        {header}
+        <LoadErrorPanel
+          message={error}
+          retrying={loading}
+          onRetry={handleRetry}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-10">
       {/* ── Factory pulse hero (temporarily hidden; restore later) ─
       <FactoryPulseBanner pulse={owner?.pulse} loading={loading} />
       */}
 
-      {/* ── Header: live badge + period toggle ───────────────────── */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-          <span className="dash-live-badge inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-[11px] font-semibold">
-            <span className="relative flex h-2 w-2">
-              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[var(--status-active)] opacity-75" />
-              <span className="relative inline-flex h-2 w-2 rounded-full bg-[var(--status-active)]" />
-            </span>
-            {t("live")}
-            {lastUpdated && (
-              <span className="font-normal text-muted-foreground tabular-nums">
-                {t("lastUpdated", { time: timeFormatter.format(lastUpdated) })}
-              </span>
-            )}
-          </span>
-          <p className="text-xs text-muted-foreground">
-            {t("periodNote")}
-          </p>
-        </div>
-        <PeriodToggle
-          value={period}
-          onChange={handlePeriodChange}
-          disabled={loading}
-        />
-      </div>
-
-      {error && (
-        <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive">
-          {error}
-        </div>
-      )}
+      {header}
 
       {/* ── Owner KPI cards ──────────────────────────────────────────── */}
       <div className="grid gap-4 grid-cols-2 md:grid-cols-2 lg:grid-cols-4">

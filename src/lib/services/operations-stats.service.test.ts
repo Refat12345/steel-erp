@@ -16,6 +16,13 @@ vi.mock("next/cache", () => ({
   unstable_cache: (fn: () => unknown) => fn,
   revalidateTag: vi.fn(),
 }));
+// Pass-through: tests share one fake clock, so a real cache would leak
+// payloads between them. Expiry itself is covered in ttl-cache.test.ts.
+vi.mock("@/lib/ttl-cache", () => ({
+  createTtlCache: () => ({
+    get: (_key: string, build: () => Promise<unknown>) => build(),
+  }),
+}));
 
 import {
   getOwnerStatsCached,
@@ -811,6 +818,47 @@ describe("owner dashboard period boundaries", () => {
         },
       }),
     );
+  });
+
+  it.each([
+    // 31-day month after a 30-day month: used to reach Dec 1 14:00.
+    {
+      now: new Date(2026, 11, 31, 14, 0, 0, 0),
+      prevFrom: new Date(2026, 10, 1, 8, 0, 0, 0),
+      monthStart: new Date(2026, 11, 1, 8, 0, 0, 0),
+    },
+    // March after February: used to reach Mar 3 18:00.
+    {
+      now: new Date(2027, 2, 31, 18, 0, 0, 0),
+      prevFrom: new Date(2027, 1, 1, 8, 0, 0, 0),
+      monthStart: new Date(2027, 2, 1, 8, 0, 0, 0),
+    },
+  ])(
+    "never lets the previous-month window spill into the current month ($now)",
+    async ({ now, prevFrom, monthStart }) => {
+      vi.setSystemTime(now);
+
+      await getOwnerStatsCached("month");
+
+      expect(mockPrisma.truckOperation.findMany).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          where: {
+            status: "Completed",
+            closedAt: { gte: prevFrom, lt: monthStart },
+          },
+        }),
+      );
+    },
+  );
+
+  it("stamps the payload with the time the figures were computed", async () => {
+    const now = new Date(2026, 5, 7, 9, 30, 0, 0);
+    vi.setSystemTime(now);
+
+    const stats = await getOwnerStatsCached("today");
+
+    expect(stats.generatedAt).toBe(now.toISOString());
   });
 
   it("sizes month activity as one bucket per operational day from the 1st", async () => {

@@ -20,9 +20,10 @@
  *      queue, average cycle/tare/loading times, cancellation rate,
  *      stuck-truck list with thresholds.
  *
- * Both tiers are cached for 30 seconds via `unstable_cache`. The cache
- * key includes the time-window so the same payload is shared across
- * concurrent viewers within the window.
+ * Both tiers are cached in-process for 30 seconds via `createTtlCache`,
+ * which never serves an expired payload. The cache key includes the
+ * time-window so the same payload is shared across concurrent viewers
+ * within the window.
  *
  * Why not cache them as one combined payload? Keeping them separate
  * lets the route handler skip the OPS query entirely for users that
@@ -44,6 +45,7 @@ import {
   DASHBOARD_STATS_CACHE_TAG,
   getAnalyticsStartDateValue,
 } from "@/lib/services/settings.service";
+import { createTtlCache } from "@/lib/ttl-cache";
 import type { TruckStatus, SalesOrderGrade } from "@prisma/client";
 
 // ─── Period & Time Helpers ─────────────────────────────────────────────
@@ -304,6 +306,9 @@ export interface GradeTotal {
 
 export interface OwnerStats {
   period: DashboardPeriod;
+  /** ISO instant the figures were computed — the UI shows this as "last
+   *  updated", not the time the browser happened to fetch them. */
+  generatedAt: string;
   /** Configured analytics start (YYYY-MM-DD) — null when the dashboard
    *  computes over the full history. Surfaced so the UI can disclose it. */
   analyticsStartDate: string | null;
@@ -460,7 +465,16 @@ async function buildOwnerStats(period: DashboardPeriod): Promise<OwnerStats> {
   if (period === "month") {
     prevFrom = new Date(rawFrom);
     prevFrom.setMonth(prevFrom.getMonth() - 1);
-    prevTo = new Date(prevFrom.getTime() + (now.getTime() - rawFrom.getTime()));
+    // Capped at the start of the current month: when the previous month is
+    // shorter, the elapsed slice would otherwise spill into this month
+    // (Dec 31 14:00 → Nov 1 + 30d 6h = Dec 1 14:00) and count its trucks on
+    // both sides of the comparison.
+    prevTo = new Date(
+      Math.min(
+        prevFrom.getTime() + (now.getTime() - rawFrom.getTime()),
+        rawFrom.getTime(),
+      ),
+    );
   } else if (period === "week") {
     prevFrom = new Date(rawFrom);
     prevFrom.setDate(prevFrom.getDate() - 7);
@@ -858,6 +872,7 @@ async function buildOwnerStats(period: DashboardPeriod): Promise<OwnerStats> {
 
   return {
     period,
+    generatedAt: now.toISOString(),
     analyticsStartDate: analyticsStartValue,
     kpis,
     trends,
@@ -1057,26 +1072,27 @@ async function buildOpsStats(): Promise<OpsStats> {
 
 // ─── Cached entry points ──────────────────────────────────────────────
 
-const OWNER_CACHE_TTL_SECONDS = 30;
-const OPS_CACHE_TTL_SECONDS = 30;
+const STATS_CACHE_TTL_MS = 30_000;
+
+const ownerStatsCache = createTtlCache<OwnerStats>(STATS_CACHE_TTL_MS);
+const opsStatsCache = createTtlCache<OpsStats>(STATS_CACHE_TTL_MS);
+
+// Keys carry the analytics start so a settings change is picked up without
+// waiting for the TTL, and the operational day so the 08:00 rollover never
+// shows the previous day's payload as "today".
 
 export async function getOwnerStatsCached(
   period: DashboardPeriod,
 ): Promise<OwnerStats> {
-  return unstable_cache(
-    () => buildOwnerStats(period),
-    // v6: live-floor counters floored at the analytics start.
-    ["operations-dashboard-owner-v6", period],
-    {
-      revalidate: OWNER_CACHE_TTL_SECONDS,
-      tags: [DASHBOARD_STATS_CACHE_TAG],
-    },
-  )();
+  const analyticsStart = (await getAnalyticsStartDateValue()) ?? "-";
+  const opDay = operationalDateKey(new Date());
+  return ownerStatsCache.get(`${period}|${opDay}|${analyticsStart}`, () =>
+    buildOwnerStats(period),
+  );
 }
 
 export async function getOpsStatsCached(): Promise<OpsStats> {
-  return unstable_cache(() => buildOpsStats(), ["operations-dashboard-ops"], {
-    revalidate: OPS_CACHE_TTL_SECONDS,
-    tags: [DASHBOARD_STATS_CACHE_TAG],
-  })();
+  const analyticsStart = (await getAnalyticsStartDateValue()) ?? "-";
+  const opDay = operationalDateKey(new Date());
+  return opsStatsCache.get(`${opDay}|${analyticsStart}`, () => buildOpsStats());
 }
